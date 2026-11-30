@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import platform
@@ -108,6 +109,21 @@ def get_extra_config(conf: DatasourceConf):
     return config_dict
 
 
+def get_hs2_auth_config(ds_type: str, conf: DatasourceConf, extra_config: dict) -> dict:
+    """Resolve HS2 authentication without overriding explicit Kerberos settings."""
+    config = dict(extra_config)
+    auth = config.get('auth', '').upper()
+    if auth == 'KERBEROS':
+        config['auth'] = auth
+        config.setdefault('kerberos_service_name', 'impala' if ds_type == 'impala' else 'hive')
+        # Kerberos uses the worker's credential cache, never a database password.
+        config.pop('password', None)
+    elif conf.password:
+        config['password'] = conf.password
+        config['auth'] = auth or 'LDAP'
+    return config
+
+
 def get_origin_connect(type: str, conf: DatasourceConf):
     extra_config_dict = get_extra_config(conf)
     if equals_ignore_case(type, "sqlServer"):
@@ -155,7 +171,10 @@ def parse_hive_table_rows(res, is_spark: bool):
             # Spark Thrift Server returns (database, tableName, isTemporary).
             if len(row) >= 2:
                 # Skip a possible in-band header row over the legacy Hive-JDBC path.
-                if row[1].lower() == 'tablename':
+                if (len(row) == 3
+                        and row[0].strip().lower() in ('database', 'namespace')
+                        and row[1].strip().lower() == 'tablename'
+                        and row[2].strip().lower() == 'istemporary'):
                     continue
                 name = row[1].strip()
             else:
@@ -195,7 +214,9 @@ def parse_hive_field_rows(res, is_spark: bool):
         type_str = (field_type or '').strip() if isinstance(field_type, str) else (str(field_type).strip() if field_type else '')
 
         # Legacy Hive-JDBC path may return the column header row as data.
-        if is_spark and stripped_name.lower() == 'col_name':
+        if (is_spark and stripped_name.lower() == 'col_name'
+                and type_str.lower() == 'data_type'
+                and str(field_comment or '').strip().lower() == 'comment'):
             continue
 
         # DESCRIBE includes section headings and repeats partition columns.
@@ -266,6 +287,11 @@ def get_session(ds: CoreDatasource | AssistantOutDsSchema):
 
 def get_driver_connection(ds: CoreDatasource | AssistantOutDsSchema, db_config: dict = {}, use_pool: bool = False):
     conf = DatasourceConf(**json.loads(aes_decrypt(ds.configuration)))
+    if getattr(conf, 'kerberosMode', False):
+        if not equals_ignore_case(ds.type, 'hive', 'impala'):
+            raise ValueError('Kerberos requires HiveServer2')
+        from apps.db.kerberos_connection import KerberosConnection, KerberosPool
+        return KerberosPool(conf.model_dump()) if use_pool else KerberosConnection(conf.model_dump())
     extra_config_dict = get_extra_config(conf)
 
     pool_config = {
@@ -346,10 +372,8 @@ def get_driver_connection(ds: CoreDatasource | AssistantOutDsSchema, db_config: 
                 options=f"-c statement_timeout={conf.timeout * 1000}",
                 **conn_conf
             )
-    elif equals_ignore_case(ds.type, 'hive'):
-        if conf.password:
-            conn_conf['password'] = conf.password
-            conn_conf['auth'] = 'LDAP'
+    elif equals_ignore_case(ds.type, 'hive', 'impala'):
+        conn_conf = get_hs2_auth_config(ds.type, conf, conn_conf)
 
         if not use_pool:
             conn = hive.connect(host=conf.host, port=conf.port, username=conf.username, database=conf.database,
@@ -368,6 +392,9 @@ def get_driver_connection(ds: CoreDatasource | AssistantOutDsSchema, db_config: 
 
 
 def get_driver_pool(ds: CoreDatasource | AssistantOutDsSchema, db_config: dict = {}):
+    conf = DatasourceConf(**json.loads(aes_decrypt(ds.configuration)))
+    if getattr(conf, 'kerberosMode', False):
+        return get_driver_connection(ds, db_config, use_pool=True)
     pool = driver_pool_manager.get_pool(ds, db_config)
     return pool
 
@@ -391,6 +418,15 @@ def check_connection(trans: Optional[Trans], ds: CoreDatasource | AssistantOutDs
             return False
     else:
         conf = DatasourceConf(**json.loads(aes_decrypt(ds.configuration)))
+        if getattr(conf, 'kerberosMode', False):
+            try:
+                with get_driver_connection(ds) as connection, connection.cursor() as cursor:
+                    cursor.execute('select 1')
+                return True
+            except Exception:
+                if is_raise:
+                    raise HTTPException(status_code=500, detail=trans('i18n_ds_kerberos_failed')) from None
+                return False
         extra_config_dict = get_extra_config(conf)
         if equals_ignore_case(ds.type, 'dm'):
             with dmPython.connect(user=conf.username, password=conf.password, server=conf.host,
@@ -446,12 +482,12 @@ def check_connection(trans: Optional[Trans], ds: CoreDatasource | AssistantOutDs
                     if is_raise:
                         raise HTTPException(status_code=500, detail=trans('i18n_ds_invalid') + f': {e.args}')
                     return False
-        elif equals_ignore_case(ds.type, 'hive'):
-            if conf.password:
-                extra_config_dict['password'] = conf.password
-                extra_config_dict['auth'] = 'LDAP'
-            with hive.connect(host=conf.host, port=conf.port, username=conf.username, database=conf.database,
-                              **extra_config_dict) as conn, conn.cursor() as cursor:
+        elif equals_ignore_case(ds.type, 'hive', 'impala'):
+            extra_config_dict = get_hs2_auth_config(ds.type, conf, extra_config_dict)
+            connection = (get_driver_connection(ds) if getattr(conf, 'kerberosMode', False) else
+                          hive.connect(host=conf.host, port=conf.port, username=conf.username,
+                                       database=conf.database, **extra_config_dict))
+            with connection as conn, conn.cursor() as cursor:
                 try:
                     cursor.execute('select 1')
                     SQLBotLogUtil.info("success")
@@ -511,9 +547,9 @@ def get_version(ds: CoreDatasource | AssistantOutDsSchema):
                     cursor.execute(sql, timeout=10, **extra_config_dict)
                     res = cursor.fetchall()
                     version = res[0][0]
-            elif equals_ignore_case(ds.type, 'doris', 'starrocks'):
+            elif equals_ignore_case(ds.type, 'doris', 'starrocks', 'impala'):
                 t_conf = {'connect_timeout': 10, 'read_timeout': 10}
-                with get_driver_pool(ds, t_conf).connection() as conn, conn.cursor() as cursor:
+                with get_driver_pool(ds, {} if equals_ignore_case(ds.type, 'impala') else t_conf).connection() as conn, conn.cursor() as cursor:
                     cursor.execute(sql)
                     res = cursor.fetchall()
                     version = res[0][0]
@@ -617,7 +653,7 @@ def get_tables(ds: CoreDatasource):
             res = get_es_index(conf)
             res_list = [TableSchema(*item) for item in res]
             return res_list
-        elif equals_ignore_case(ds.type, 'hive'):
+        elif equals_ignore_case(ds.type, 'hive', 'impala'):
             with get_driver_connection(ds) as conn, conn.cursor() as cursor:
                 cursor.execute(sql)
                 res = cursor.fetchall()
@@ -668,7 +704,7 @@ def get_fields(ds: CoreDatasource, table_name: str = None):
             res = get_es_fields(conf, table_name)
             res_list = [ColumnSchema(*item) for item in res]
             return res_list
-        elif equals_ignore_case(ds.type, 'hive'):
+        elif equals_ignore_case(ds.type, 'hive', 'impala'):
             with get_driver_pool(ds).connection() as conn, conn.cursor() as cursor:
                 cursor.execute(sql)
                 res = cursor.fetchall()
@@ -1015,7 +1051,7 @@ def exec_sql(ds: CoreDatasource | AssistantOutDsSchema, sql: str, origin_column=
                         "sql": bytes.decode(base64.b64encode(bytes(sql, 'utf-8')))}
             except Exception as ex:
                 raise Exception(str(ex))
-        elif equals_ignore_case(ds.type, 'hive'):
+        elif equals_ignore_case(ds.type, 'hive', 'impala'):
             with get_driver_pool(ds).connection() as conn, conn.cursor() as cursor:
                 try:
                     # Hive uses backticks for identifiers; normalize quoted identifiers as a compatibility fallback.
@@ -1143,7 +1179,7 @@ def get_sqlglot_dialect(ds_type: str) -> str:
         return 'mysql'
     elif equals_ignore_case(ds_type, 'sqlServer'):
         return 'tsql'
-    elif equals_ignore_case(ds_type, 'hive'):
+    elif equals_ignore_case(ds_type, 'hive', 'impala'):
         return 'hive'
     return None
 
@@ -1171,6 +1207,7 @@ DS_SPECIFIC_DANGEROUS_FUNCTIONS = {
     'sqlserver': {'EXEC', 'xp_cmdshell', 'sp_executesql'},
     'oracle': {'UTL_FILE', 'DBMS_PIPE', 'DBMS_LOCK'},
     'hive': {'ADD FILE', 'ADD JAR'},
+    'impala': {'ADD FILE', 'ADD JAR'},
 }
 
 # 危险模式正则表达式（用于检查特殊语法）
@@ -1295,13 +1332,23 @@ class ConnectionPoolManager:
         """
         self.max_pools = max_pools
         self._pools = OrderedDict()  # datasource_id -> (sessionmaker, Engine)
+        self._fingerprints = {}
         self._lock = threading.Lock()  # 保证多线程安全
 
     def get_pool(self, ds: CoreDatasource | AssistantOutDsSchema, **db_config):
         """
         get connection pool（lazy load + LRU update）
         """
+        # Compare the persisted configuration on every process-local lookup.
+        # Store only a digest, never a second copy of connection credentials.
+        fingerprint = hashlib.sha256(repr((
+            ds.type, ds.configuration, db_config
+        )).encode()).digest()
         with self._lock:
+            if ds.id in self._pools and self._fingerprints.get(ds.id) != fingerprint:
+                stale = self._pools.pop(ds.id)
+                self._fingerprints.pop(ds.id, None)
+                stale[1].dispose()
             if ds.id:
                 # 1. 如果连接池已存在，将其移动到字典末尾（标记为最近使用）
                 if ds.id in self._pools:
@@ -1314,18 +1361,21 @@ class ConnectionPoolManager:
                 # 2. 如果连接池不存在，检查是否达到上限，若达到则淘汰最久未使用的（字典头部）
                 if len(self._pools) >= self.max_pools:
                     oldest_id, (_, oldest_engine) = self._pools.popitem(last=False)
+                    self._fingerprints.pop(oldest_id, None)
                     oldest_engine.dispose()  # 安全关闭被驱逐的连接池
                     print(f"[LRU] remove oldest: {oldest_id}")
 
             # 3. 创建新连接池并放入字典末尾
             engine = get_engine(ds, use_pool=True)
             new_pool = sessionmaker(bind=engine)
+            self._fingerprints[ds.id] = fingerprint
             self._pools[ds.id] = (new_pool, engine)
             print(f"[LRU] create: {ds.id}")
             return new_pool
 
     def remove_pool(self, datasource_id):
         with self._lock:
+            self._fingerprints.pop(datasource_id, None)
             if datasource_id in self._pools:
                 # 1. 从字典中移除并获取该连接池对象
                 _, engine = self._pools.pop(datasource_id)
@@ -1341,6 +1391,7 @@ class ConnectionPoolManager:
             for _, engine in self._pools.values():
                 engine.dispose()
             self._pools.clear()
+            self._fingerprints.clear()
 
 
 pool_manager = ConnectionPoolManager(max_pools=500)
@@ -1354,13 +1405,23 @@ class DriverConnectionPoolManager:
         """
         self.max_pools = max_pools
         self._pools = OrderedDict()  # 使用有序字典实现 LRU
+        self._fingerprints = {}
         self._lock = threading.Lock()  # 保证多线程安全
 
     def get_pool(self, ds: CoreDatasource | AssistantOutDsSchema, db_config):
         """
         get connection pool（lazy load + LRU update）
         """
+        # Compare the persisted configuration on every process-local lookup.
+        # Store only a digest, never a second copy of connection credentials.
+        fingerprint = hashlib.sha256(repr((
+            ds.type, ds.configuration, db_config
+        )).encode()).digest()
         with self._lock:
+            if ds.id in self._pools and self._fingerprints.get(ds.id) != fingerprint:
+                stale = self._pools.pop(ds.id)
+                self._fingerprints.pop(ds.id, None)
+                stale.close()
             if ds.id:
                 # 1. 如果连接池已存在，将其移动到字典末尾（标记为最近使用）
                 if ds.id in self._pools:
@@ -1373,17 +1434,20 @@ class DriverConnectionPoolManager:
                 # 2. 如果连接池不存在，检查是否达到上限，若达到则淘汰最久未使用的（字典头部）
                 if len(self._pools) >= self.max_pools:
                     oldest_id, oldest_pool = self._pools.popitem(last=False)
+                    self._fingerprints.pop(oldest_id, None)
                     oldest_pool.close()  # 安全关闭被驱逐的连接池
                     print(f"[LRU] remove oldest: {oldest_id}")
 
             # 3. 创建新连接池并放入字典末尾
             new_pool = get_driver_connection(ds, db_config, use_pool=True)
+            self._fingerprints[ds.id] = fingerprint
             self._pools[ds.id] = new_pool
             print(f"[LRU] create: {ds.id}")
             return new_pool
 
     def remove_pool(self, datasource_id):
         with self._lock:
+            self._fingerprints.pop(datasource_id, None)
             if datasource_id in self._pools:
                 # 1. 从字典中移除并获取该连接池对象
                 pool = self._pools.pop(datasource_id)
@@ -1399,6 +1463,7 @@ class DriverConnectionPoolManager:
             for pool in self._pools.values():
                 pool.close()
             self._pools.clear()
+            self._fingerprints.clear()
 
 
 driver_pool_manager = DriverConnectionPoolManager(max_pools=500)
