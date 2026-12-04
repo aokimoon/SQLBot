@@ -84,7 +84,7 @@ Endpoint 命名沿既有风格：
 主要入口在 `backend/apps/chat/api/chat.py`：
 
 1. `POST /chat/start` 与 `POST /chat/assistant/start` 在工作空间内创建会话，并可绑定初始数据源或助手上下文。
-2. `POST /chat/question` 先解析快速命令。普通问题进入 `stream_sql`；`/regenerate` 直接再生。`/analysis` 和 `/predict` 在会话内会直接拒绝（temporary not supported），实际通过 `POST /record/{chat_record_id}/{action_type}` 触发。
+2. 普通聊天和 MCP 提问共用 `question_answer_inner`，在解析快速命令前校验会话属于当前工作空间和当前用户。普通问题进入 `stream_sql`；`/regenerate` 进入再生流程。`/analysis` 和 `/predict` 在会话内会直接拒绝（temporary not supported），实际通过 `POST /record/{chat_record_id}/{action_type}` 触发。
 3. `stream_sql` 构造 `LLMService`，创建 `ChatRecord`，并启动异步执行。
 4. 问数任务先执行一次问题补全（`LLMService.complete_question`；提示词位于 `templates/template.yaml` 的 `template.sql.complete_question`，通过现有模板加载器读取并缓存），结果在本任务复用，模型失败或输出无效时使用原始问题；不受关键词开关控制，不覆盖原始提问和 SQL 历史。已绑定数据源时，服务随后仅从补全意图提取业务词并按知识作用域扩展同义词，再筛选适用的术语、SQL 示例和自定义提示词，随后组装 SQL 消息；筛选的作用域、命中和组合规则见 `docs/agents/knowledge-enhancement.md`。
 5. 未绑定数据源时，复用本轮补全问题进行数据源向量预筛选与模型选择；实际向量输入先按部署 tokenizer 检查，超限或无法编码则保留原本合法候选。单候选直接选定，动态数据源不增加静态向量预筛选；模型返回的 ID 必须属于本次候选集合才可写入会话。选定后复用同轮补全结果，后续追问沿用会话数据源。
@@ -98,6 +98,7 @@ Endpoint 命名沿既有风格：
 
 ### 记录状态与衍生关系
 
+- 读取会话详情、会话详情附带的数据以及单条记录的结果、日志、用量和导出时，校验当前用户归属及会话所属工作空间。按记录访问时，从数据库中的记录关联会话，实时查询在执行数据源 SQL 前完成校验。
 - 记录终态二元：`finish=true` 即终态，`error` 非空即失败。生成 SQL、执行、图表任一阶段失败都写同一个 `error` 字段；失败阶段从已填充字段推断（有 SQL 无数据为执行失败，有数据无图表为图表失败），精确失败点看 ChatLog 的 `error` 标记。
 - 分析和预测各生成一条新的完整记录，复制源记录的问题、图表和数据，以 `analysis_record_id` / `predict_record_id` 指回源记录；衍生记录不能再被分析、预测或再生。
 - 再生记录以 `regenerate_record_id` 指向被再生记录，形成链，沿链回溯可取到原始问题。

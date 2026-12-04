@@ -14,7 +14,7 @@ from apps.chat.curd.chat import delete_chat_with_user, get_chart_data_with_user,
     list_chats, get_chat_with_records, create_chat, get_chat_chart_data, get_chat_predict_data, \
     get_chat_with_records_with_data, get_chat_record_by_id, \
     format_json_data, format_json_list_data, get_chart_config, list_recent_questions, rename_chat_with_user, \
-    get_chat_log_history, get_chart_data_with_user_live
+    get_chat_log_history, get_chart_data_with_user_live, get_chat_record_for_user
 from apps.chat.models.chat_model import CreateChat, ChatRecord, RenameChat, ChatQuestion, AxisObj, QuickCommand, \
     ChatInfo, Chat, ChatFinishStep, ChatQuestionBase, SimpleChat, ChatItem
 from apps.chat.task.llm import LLMService
@@ -22,7 +22,7 @@ from apps.swagger.i18n import PLACEHOLDER_PREFIX
 from apps.system.schemas.permission import SqlbotPermission, require_permissions
 from common.audit.models.log_model import OperationType, OperationModules
 from common.audit.schemas.logger_decorator import LogConfig, system_log
-from common.core.deps import CurrentAssistant, SessionDep, CurrentUser, Trans
+from common.core.deps import CurrentAssistant, SessionDep, CurrentUser, Trans, i18n
 from common.utils.command_utils import parse_quick_command
 from common.utils.data_format import DataFormat
 
@@ -261,6 +261,11 @@ async def question_answer_inner(session: SessionDep, current_user: CurrentUser, 
                                 stream: bool = True,
                                 finish_step: ChatFinishStep = ChatFinishStep.GENERATE_CHART, embedding: bool = False,
                                 return_img: bool = True):
+    chat = session.get(Chat, request_question.chat_id)
+    if chat is None or chat.oid != current_user.oid or chat.create_by != current_user.id:
+        trans = i18n(lang=current_user.language)
+        raise HTTPException(status_code=403, detail=trans('i18n_permission.permission_resource_limit'))
+
     try:
         command, text_before_command, record_id, warning_info = parse_quick_command(request_question.question)
         if command:
@@ -472,16 +477,11 @@ async def analysis_or_predict(session: SessionDep, current_user: CurrentUser, ch
 @router.get("/record/{chat_record_id}/excel/export/{chat_id}", summary=f"{PLACEHOLDER_PREFIX}export_chart_data")
 @system_log(LogConfig(operation_type=OperationType.EXPORT, module=OperationModules.CHAT, resource_id_expr="chat_id", ))
 async def export_excel(session: SessionDep, current_user: CurrentUser, chat_record_id: int, chat_id: int, trans: Trans):
-    chat_record = session.get(ChatRecord, chat_record_id)
-    if not chat_record:
+    chat_record = get_chat_record_for_user(session, current_user, chat_record_id)
+    if chat_record is None:
         raise HTTPException(
             status_code=500,
-            detail=f"ChatRecord with id {chat_record_id} not found"
-        )
-    if chat_record.create_by != current_user.id:
-        raise HTTPException(
-            status_code=500,
-            detail=f"ChatRecord with id {chat_record_id} not Owned by the current user"
+            detail=trans('i18n_permission.permission_resource_limit')
         )
     is_predict_data = chat_record.predict_record_id is not None
 
