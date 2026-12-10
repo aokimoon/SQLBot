@@ -36,6 +36,8 @@ from common.core.config import settings
 import sqlglot
 from sqlglot import expressions as exp
 from pyhive import hive
+from apps.db.driver_pool import CheckedDriver
+from apps.db.hs2_pool import connect as connect_hs2
 from sqlalchemy.pool import NullPool
 from dbutils.pooled_db import PooledDB
 
@@ -60,7 +62,7 @@ def get_uri(ds: CoreDatasource) -> str:
 def get_uri_from_config(type: str, conf: DatasourceConf) -> str:
     db_url: str
     if equals_ignore_case(type, "mysql"):
-        checkParams(conf.extraJdbc, DB.mysql.illegalParams)
+        checkParams(conf.extraJdbc, ["local_infile", "read_default_file", "read_default_group"])
         if conf.extraJdbc is not None and conf.extraJdbc != '':
             db_url = f"mysql+pymysql://{urllib.parse.quote(conf.username)}:{urllib.parse.quote(conf.password)}@{conf.host}:{conf.port}/{conf.database}?{conf.extraJdbc}"
         else:
@@ -101,8 +103,11 @@ def get_extra_config(conf: DatasourceConf):
     if conf.extraJdbc:
         config_arr = conf.extraJdbc.split("&")
         for config in config_arr:
-            kv = config.split("=")
+            kv = config.split("=", 1)
             if len(kv) == 2 and kv[0] and kv[1]:
+                # Never allow driver options to enable server-requested local file reads.
+                if urllib.parse.unquote_plus(kv[0]).lower() in {"local_infile", "read_default_file", "read_default_group"}:
+                    raise HTTPException(status_code=500, detail=f'Illegal Parameter: {kv[0]}')
                 config_dict[kv[0]] = kv[1]
             else:
                 raise Exception(f'param: {config} is error')
@@ -264,7 +269,7 @@ def get_engine(ds: CoreDatasource, timeout: int = 0, use_pool: bool = False) -> 
         engine = create_engine(get_uri(ds), connect_args={"tcp_connect_timeout": conf.timeout}, **db_config)
     elif equals_ignore_case(ds.type, 'mysql'):  # mysql
         ssl_mode = {"require": True} if conf.ssl else None
-        engine = create_engine(get_uri(ds), connect_args={"connect_timeout": conf.timeout, "ssl": ssl_mode},
+        engine = create_engine(get_uri(ds), connect_args={"connect_timeout": conf.timeout, "ssl": ssl_mode, "local_infile": False},
                                **db_config)
     else:  # ck
         engine = create_engine(get_uri(ds), connect_args={"connect_timeout": conf.timeout}, **db_config)
@@ -294,10 +299,12 @@ def get_driver_connection(ds: CoreDatasource | AssistantOutDsSchema, db_config: 
         return KerberosPool(conf.model_dump()) if use_pool else KerberosConnection(conf.model_dump())
     extra_config_dict = get_extra_config(conf)
 
+    pool_size = conf.poolSize if conf.poolSize else 5
     pool_config = {
-        'maxconnections': conf.poolSize if conf.poolSize else 5,
-        'mincached': 5,
-        'maxcached': 10,
+        'maxconnections': pool_size,
+        # DBUtils raises maxconnections to mincached/maxcached if they are larger
+        'mincached': min(5, pool_size),
+        'maxcached': min(10, pool_size),
         'blocking': True,
         'maxusage': 100,
         'ping': 1,
@@ -311,7 +318,7 @@ def get_driver_connection(ds: CoreDatasource | AssistantOutDsSchema, db_config: 
                                     port=conf.port, **conn_conf)
         else:
             conn = PooledDB(
-                creator=dmPython,
+                creator=CheckedDriver(dmPython, "SELECT 1 FROM DUAL"),
                 user=conf.username,
                 password=conf.password,
                 server=conf.host,
@@ -320,7 +327,7 @@ def get_driver_connection(ds: CoreDatasource | AssistantOutDsSchema, db_config: 
             )
     elif equals_ignore_case(ds.type, 'doris', 'starrocks'):
         ssl_args = {'ssl': {'ssl_mode': 'REQUIRE'}} if conf.ssl else {}
-        args = conn_conf | ssl_args
+        args = conn_conf | ssl_args | {"local_infile": False}
         if not use_pool:
             conn = pymysql.connect(user=conf.username, passwd=conf.password, host=conf.host,
                                    port=conf.port, db=conf.database, connect_timeout=conf.timeout,
@@ -346,7 +353,7 @@ def get_driver_connection(ds: CoreDatasource | AssistantOutDsSchema, db_config: 
                                               timeout=conf.timeout, **conn_conf)
         else:
             conn = PooledDB(
-                creator=redshift_connector,
+                creator=CheckedDriver(redshift_connector),
                 host=conf.host,
                 port=conf.port,
                 database=conf.database,
@@ -363,7 +370,7 @@ def get_driver_connection(ds: CoreDatasource | AssistantOutDsSchema, db_config: 
                                     **conn_conf)
         else:
             conn = PooledDB(
-                creator=psycopg2,
+                creator=CheckedDriver(psycopg2),
                 host=conf.host,
                 port=conf.port,
                 database=conf.database,
@@ -380,7 +387,7 @@ def get_driver_connection(ds: CoreDatasource | AssistantOutDsSchema, db_config: 
                                 **conn_conf)
         else:
             conn = PooledDB(
-                creator=hive,
+                creator=connect_hs2,
                 host=conf.host,
                 port=conf.port,
                 username=conf.username,
@@ -444,7 +451,7 @@ def check_connection(trans: Optional[Trans], ds: CoreDatasource | AssistantOutDs
             ssl_args = {'ssl': {'ssl_mode': 'REQUIRE'}} if conf.ssl else {}
             with pymysql.connect(user=conf.username, passwd=conf.password, host=conf.host,
                                  port=conf.port, db=conf.database, connect_timeout=10,
-                                 read_timeout=10, **extra_config_dict, **ssl_args) as conn, conn.cursor() as cursor:
+                                 read_timeout=10, **(extra_config_dict | ssl_args | {"local_infile": False})) as conn, conn.cursor() as cursor:
                 try:
                     cursor.execute('select 1')
                     SQLBotLogUtil.info("success")
@@ -1296,14 +1303,22 @@ def check_sql_read(sql: str, ds: CoreDatasource | AssistantOutDsSchema) -> tuple
         write_types = (
             exp.Insert, exp.Update, exp.Delete,
             exp.Create, exp.Drop, exp.Alter,
-            exp.Merge, exp.Copy
+            exp.Merge, exp.Copy, exp.TruncateTable,
+            exp.Set, exp.Grant, exp.Revoke, exp.Into
         )
 
         for stmt in statements:
             if stmt is None:
                 continue
-            if isinstance(stmt, write_types):
-                return False, f"SQL contains write operation: {type(stmt).__name__}"
+            # 递归检查，CTE 中的写操作和 SELECT ... INTO 也会被拦截
+            write_node = stmt.find(*write_types)
+            if write_node is not None:
+                return False, f"SQL contains write operation: {type(write_node).__name__}"
+            # sqlglot 无法解析的语句会退化为 Command（如 CALL），按其关键字检查
+            if isinstance(stmt, exp.Command):
+                command = str(stmt.this).upper()
+                if command not in allowed_read_commands:
+                    return False, f"SQL command '{command}' is not allowed"
 
         if first_keyword not in allowed_read_commands:
             return False, f"SQL command '{first_keyword}' is not allowed. Only SELECT and WITH are permitted"
@@ -1315,11 +1330,11 @@ def check_sql_read(sql: str, ds: CoreDatasource | AssistantOutDsSchema) -> tuple
 
 
 def checkParams(extraParams: str, illegalParams: List[str]):
-    kvs = extraParams.split('&')
+    kvs = (extraParams or '').split('&')
     for kv in kvs:
         if kv and '=' in kv:
-            k, v = kv.split('=')
-            if k in illegalParams:
+            k, v = kv.split('=', 1)
+            if urllib.parse.unquote_plus(k).lower() in illegalParams:
                 raise HTTPException(status_code=500, detail=f'Illegal Parameter: {k}')
 
 
