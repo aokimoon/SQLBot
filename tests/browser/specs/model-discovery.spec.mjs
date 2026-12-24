@@ -53,6 +53,73 @@ test("fetch without key, deduplicate, search, preserve address, and save manual 
     .toBe("manual-model");
 });
 
+async function saveWithCheckStream(page) {
+  await page.goto("/full.html");
+  await page.evaluate(() => {
+    window.LicenseGenerator = { sqlbotEncrypt: (value) => value };
+    const original = window.fetch;
+    window.fetch = (url, options) => {
+      if (url !== "/api/system/aimodel/status") return original(url, options);
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              window.checkStream = controller;
+            },
+          }),
+        ),
+      );
+    };
+  });
+  await page.getByRole("button", { name: "添加模型" }).click();
+  await page
+    .getByRole("dialog")
+    .getByText("通用OpenAI", { exact: true })
+    .click();
+  await page.route("**/api/system/aimodel", (route) =>
+    route.fulfill({ json: {} }),
+  );
+  await page.getByPlaceholder("请输入模型名称").fill("Synthetic");
+  await page.getByRole("combobox", { name: /基础模型/ }).fill("demo-chat");
+  await page.getByRole("option", { name: "demo-chat", exact: true }).click();
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await page.waitForFunction(() => !!window.checkStream);
+}
+
+test("connection check displays an error split across UTF-8 chunks", async ({
+  page,
+}) => {
+  await saveWithCheckStream(page);
+  await page.evaluate(() => {
+    // Split inside the final Chinese character and omit the trailing newline.
+    const bytes = new TextEncoder().encode(
+      '{"content":"ok"}\n{"error":"连接超时"}',
+    );
+    window.checkStream.enqueue(bytes.slice(0, -3));
+    window.checkStream.enqueue(bytes.slice(-3));
+    window.checkStream.close();
+  });
+  await expect(page.getByText("连接超时", { exact: true })).toBeVisible();
+});
+
+for (const [scenario, chunk] of [
+  ["complete error before a separate newline", '{"error":"连接超时"}'],
+  ["complete line before a truncated error", '{"error":"连接超时"}\n{"error":"'],
+]) {
+  test(`connection check timeout keeps the ${scenario}`, async ({ page }) => {
+    await page.clock.install();
+    await saveWithCheckStream(page);
+    await page.clock.fastForward(9200);
+    await page.evaluate((chunk) => {
+      const encoder = new TextEncoder();
+      window.checkStream.enqueue(encoder.encode(chunk));
+      window.checkStream.enqueue(encoder.encode('\n{"error":"late"}\n'));
+      window.checkStream.close();
+    }, chunk);
+    await expect(page.getByText("连接超时", { exact: true })).toBeVisible();
+  });
+}
+
 test("successful discovery replaces built-ins, preserves selection, and falls back after empty or failure", async ({
   page,
 }) => {

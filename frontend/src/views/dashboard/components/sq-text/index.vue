@@ -58,7 +58,8 @@ const props = defineProps({
 const { configItem } = toRefs(props)
 const tinymceId = 'vue-tinymce-' + +new Date() + ((Math.random() * 1000).toFixed(0) + '')
 const init = reactive({
-  base_url: '/tinymce', // 指向 public/tinymce 目录
+  base_url: '/tinymce',
+  cache_suffix: `v=${tinymce.majorVersion}.${tinymce.minorVersion}`,
   suffix: '.min',
   selector: '#' + tinymceId,
   language: 'zh_CN',
@@ -71,7 +72,8 @@ const init = reactive({
   //   ' blockquote subscript superscript removeformat | table image ',
   toolbar:
     'fontfamily fontsize | forecolor backcolor bold italic letterspacing | underline strikethrough link lineheight | formatselect | alignleft aligncenter alignright ',
-  toolbar_location: '/',
+  toolbar_location: 'top',
+  toolbar_mode: 'scrolling',
   font_family_formats:
     '微软雅黑=Microsoft YaHei;宋体=SimSun;黑体=SimHei;仿宋=FangSong;华文黑体=STHeiti;华文楷体=STKaiti;华文宋体=STSong;华文仿宋=STFangsong;Andale Mono=andale mono,times;Arial=arial,helvetica,sans-serif;Arial Black=arial black,avant garde;Book Antiqua=book antiqua,palatino;Comic Sans MS=comic sans ms,sans-serif;Courier New=courier new,courier;Georgia=georgia,palatino;Helvetica=helvetica;Impact=impact,chicago;Symbol=symbol;Tahoma=tahoma,arial,helvetica,sans-serif;Terminal=terminal,monaco;Times New Roman=times new roman,times;Trebuchet MS=trebuchet ms,geneva;Verdana=verdana,geneva;Webdings=webdings;Wingdings=wingdings',
   font_size_formats:
